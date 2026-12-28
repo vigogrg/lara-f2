@@ -8,6 +8,7 @@
 import Foundation
 import UIKit
 import Darwin
+import Metal
 
 final class LocalDiagServer {
     static let shared = LocalDiagServer()
@@ -123,6 +124,9 @@ final class LocalDiagServer {
             let mb = min(max(Int(query["mb"] ?? "32") ?? 32, 4), 128)
             sendJSON(fd, status: "200 OK", obj: runNandBench(sizeMB: mb))
 
+        case "/gpubench":
+            sendJSON(fd, status: "200 OK", obj: runGpuBench())
+
         case "/ls":
             let path = query["path"] ?? "/"
             sendJSON(fd, status: "200 OK", obj: handleLS(path: path))
@@ -150,7 +154,7 @@ final class LocalDiagServer {
         default:
             sendJSON(fd, status: "404 Not Found", obj: [
                 "error": "unknown route",
-                "routes": ["/ping", "/diag", "/bench", "/nandbench", "/ls?path=", "/read?path=", "/stat?path=", "/find?path=&match="]
+                "routes": ["/ping", "/diag", "/bench", "/nandbench", "/gpubench", "/ls?path=", "/read?path=", "/stat?path=", "/find?path=&match="]
             ])
         }
     }
@@ -424,6 +428,150 @@ final class LocalDiagServer {
                 "p95_ms": pct(wLatMs, 0.95),
                 "max_ms": wLatMs.last ?? 0
             ],
+            "thermalState": thermalStateString(ProcessInfo.processInfo.thermalState)
+        ]
+    }
+
+    private func runGpuBench() -> [String: Any] {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let cmdQueue = device.makeCommandQueue() else {
+            return ["error": "Metal unavailable"]
+        }
+
+        let msl = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        kernel void fma_fp32(device float4* out [[buffer(0)]],
+                             uint tid [[thread_position_in_grid]]) {
+            float4 a = float4(1.0001f, 1.0002f, 1.0003f, 1.0004f) + float4(tid & 7) * 1e-4f;
+            float4 b = float4(0.9999f, 0.9998f, 0.9997f, 0.9996f);
+            float4 c0 = a, c1 = b, c2 = a + b, c3 = a - b;
+            for (int i = 0; i < 1024; i++) {
+                c0 = fma(c0, b, a);
+                c1 = fma(c1, a, b);
+                c2 = fma(c2, b, c0);
+                c3 = fma(c3, a, c1);
+            }
+            out[tid] = c0 + c1 + c2 + c3;
+        }
+
+        kernel void fma_fp16(device half4* out [[buffer(0)]],
+                             uint tid [[thread_position_in_grid]]) {
+            half4 a = half4(1.001h, 1.002h, 1.003h, 1.004h);
+            half4 b = half4(0.999h, 0.998h, 0.997h, 0.996h);
+            half4 c0 = a, c1 = b, c2 = a + b, c3 = a - b;
+            for (int i = 0; i < 1024; i++) {
+                c0 = fma(c0, b, a);
+                c1 = fma(c1, a, b);
+                c2 = fma(c2, b, c0);
+                c3 = fma(c3, a, c1);
+            }
+            out[tid] = c0 + c1 + c2 + c3;
+        }
+
+        kernel void mem_copy(device const float4* src [[buffer(0)]],
+                             device float4* dst [[buffer(1)]],
+                             uint tid [[thread_position_in_grid]]) {
+            dst[tid] = src[tid];
+        }
+        """
+
+        let lib: MTLLibrary
+        do {
+            lib = try device.makeLibrary(source: msl, options: nil)
+        } catch {
+            return ["error": "shader compile failed: \(error.localizedDescription)"]
+        }
+
+        guard let fn32 = lib.makeFunction(name: "fma_fp32"),
+              let fn16 = lib.makeFunction(name: "fma_fp16"),
+              let fnMem = lib.makeFunction(name: "mem_copy"),
+              let pso32 = try? device.makeComputePipelineState(function: fn32),
+              let pso16 = try? device.makeComputePipelineState(function: fn16),
+              let psoMem = try? device.makeComputePipelineState(function: fnMem) else {
+            return ["error": "pipeline creation failed"]
+        }
+
+        let threads = 262_144
+        // 4 float4/half4 FMAs per iter = 16 scalar FMAs = 32 FLOPs per iter * 1024 iters
+        let flopsPerDispatch = Double(threads) * 1024.0 * 32.0
+
+        guard let out32 = device.makeBuffer(length: threads * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
+              let out16 = device.makeBuffer(length: threads * 8, options: .storageModeShared) else {
+            return ["error": "buffer alloc failed"]
+        }
+
+        func benchCompute(pso: MTLComputePipelineState, buf: MTLBuffer, runs: Int) -> (gflops: [Double], gpuMs: [Double]) {
+            var gflops: [Double] = []
+            var times: [Double] = []
+            let tgSize = min(pso.maxTotalThreadsPerThreadgroup, 256)
+            for i in 0..<(runs + 1) {
+                guard let cb = cmdQueue.makeCommandBuffer(),
+                      let enc = cb.makeComputeCommandEncoder() else { continue }
+                enc.setComputePipelineState(pso)
+                enc.setBuffer(buf, offset: 0, index: 0)
+                enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+                enc.endEncoding()
+                let wallT0 = CFAbsoluteTimeGetCurrent()
+                cb.commit()
+                cb.waitUntilCompleted()
+                let wallDt = CFAbsoluteTimeGetCurrent() - wallT0
+                let gpuDt = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) : wallDt
+                if i > 0 { // skip warmup
+                    times.append(gpuDt * 1000.0)
+                    gflops.append((flopsPerDispatch / max(gpuDt, 1e-9)) / 1e9)
+                }
+            }
+            return (gflops, times)
+        }
+
+        let r32 = benchCompute(pso: pso32, buf: out32, runs: 5)
+        let r16 = benchCompute(pso: pso16, buf: out16, runs: 5)
+
+        // GPU Memory Bandwidth (32 MB read + 32 MB write = 64 MB per dispatch)
+        let memElems = 2 * 1024 * 1024 // 2M * 16 bytes = 32 MB
+        let memBytes = memElems * 16
+        var memGBs: [Double] = []
+        if let src = device.makeBuffer(length: memBytes, options: .storageModeShared),
+           let dst = device.makeBuffer(length: memBytes, options: .storageModeShared) {
+            memset(src.contents(), 0x3F, memBytes)
+            let tgSize = min(psoMem.maxTotalThreadsPerThreadgroup, 256)
+            for i in 0..<6 {
+                guard let cb = cmdQueue.makeCommandBuffer(),
+                      let enc = cb.makeComputeCommandEncoder() else { continue }
+                enc.setComputePipelineState(psoMem)
+                enc.setBuffer(src, offset: 0, index: 0)
+                enc.setBuffer(dst, offset: 0, index: 1)
+                enc.dispatchThreads(MTLSize(width: memElems, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+                enc.endEncoding()
+                let wallT0 = CFAbsoluteTimeGetCurrent()
+                cb.commit()
+                cb.waitUntilCompleted()
+                let wallDt = CFAbsoluteTimeGetCurrent() - wallT0
+                let gpuDt = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) : wallDt
+                if i > 0 {
+                    // 2 * memBytes (read + write)
+                    memGBs.append((Double(memBytes * 2) / 1e9) / max(gpuDt, 1e-9))
+                }
+            }
+        }
+
+        func avg(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.reduce(0, +) / Double(a.count) }
+
+        return [
+            "gpu_name": device.name,
+            "recommended_max_working_set_mb": Double(device.recommendedMaxWorkingSetSize) / 1048576.0,
+            "fp32_gflops_avg": avg(r32.gflops),
+            "fp32_gflops_runs": r32.gflops,
+            "fp32_gpu_ms_runs": r32.gpuMs,
+            "fp16_gflops_avg": avg(r16.gflops),
+            "fp16_gflops_runs": r16.gflops,
+            "fp16_gpu_ms_runs": r16.gpuMs,
+            "gpu_mem_bw_gbs_avg": avg(memGBs),
+            "gpu_mem_bw_gbs_runs": memGBs,
             "thermalState": thermalStateString(ProcessInfo.processInfo.thermalState)
         ]
     }
