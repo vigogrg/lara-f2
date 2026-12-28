@@ -119,6 +119,10 @@ final class LocalDiagServer {
             let ms = min(max(Int(query["ms"] ?? "250") ?? 250, 50), 3000)
             sendJSON(fd, status: "200 OK", obj: runBench(ms: ms))
 
+        case "/nandbench":
+            let mb = min(max(Int(query["mb"] ?? "32") ?? 32, 4), 128)
+            sendJSON(fd, status: "200 OK", obj: runNandBench(sizeMB: mb))
+
         case "/ls":
             let path = query["path"] ?? "/"
             sendJSON(fd, status: "200 OK", obj: handleLS(path: path))
@@ -146,7 +150,7 @@ final class LocalDiagServer {
         default:
             sendJSON(fd, status: "404 Not Found", obj: [
                 "error": "unknown route",
-                "routes": ["/ping", "/diag", "/bench", "/ls?path=", "/read?path=", "/stat?path=", "/find?path=&match="]
+                "routes": ["/ping", "/diag", "/bench", "/nandbench", "/ls?path=", "/read?path=", "/stat?path=", "/find?path=&match="]
             ])
         }
     }
@@ -286,6 +290,140 @@ final class LocalDiagServer {
             "elapsed_ms": elapsed,
             "mops_per_sec": mops,
             "checksum": acc,
+            "thermalState": thermalStateString(ProcessInfo.processInfo.thermalState)
+        ]
+    }
+
+    private func runNandBench(sizeMB: Int) -> [String: Any] {
+        let totalBytes = sizeMB * 1024 * 1024
+        let chunkBytes = 1024 * 1024
+        let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("lara_nandbench_\(getpid()).bin")
+        defer { unlink(path) }
+
+        // 1. RAM bandwidth baseline (64 MB memcpy)
+        let ramSize = 32 * 1024 * 1024
+        let srcBuf = UnsafeMutableRawPointer.allocate(byteCount: ramSize, alignment: 4096)
+        let dstBuf = UnsafeMutableRawPointer.allocate(byteCount: ramSize, alignment: 4096)
+        defer { srcBuf.deallocate(); dstBuf.deallocate() }
+        memset(srcBuf, 0x5A, ramSize)
+        let ramT0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<4 {
+            memcpy(dstBuf, srcBuf, ramSize)
+        }
+        let ramDt = CFAbsoluteTimeGetCurrent() - ramT0
+        let ramGBs = (Double(ramSize * 4) / (1024.0 * 1024.0 * 1024.0)) / max(ramDt, 1e-6)
+
+        // 2. Sequential Write (F_NOCACHE + fsync)
+        let wfd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0o644)
+        guard wfd >= 0 else {
+            return ["error": "open write failed", "errno": Int(errno), "path": path]
+        }
+        _ = fcntl(wfd, F_NOCACHE, 1)
+
+        var chunk = [UInt8](repeating: 0, count: chunkBytes)
+        for i in stride(from: 0, to: chunkBytes, by: 64) {
+            chunk[i] = UInt8(truncatingIfNeeded: i)
+        }
+
+        let swT0 = CFAbsoluteTimeGetCurrent()
+        var written = 0
+        for _ in 0..<sizeMB {
+            let n = chunk.withUnsafeBytes { write(wfd, $0.baseAddress, chunkBytes) }
+            if n <= 0 { break }
+            written += n
+        }
+        let swWriteDone = CFAbsoluteTimeGetCurrent()
+        _ = fsync(wfd)
+        let swSyncDone = CFAbsoluteTimeGetCurrent()
+        close(wfd)
+
+        let seqWriteMBs = (Double(written) / 1048576.0) / max(swSyncDone - swT0, 1e-6)
+        let seqWriteNoSyncMBs = (Double(written) / 1048576.0) / max(swWriteDone - swT0, 1e-6)
+        let seqFsyncMs = (swSyncDone - swWriteDone) * 1000.0
+
+        // 3. Sequential Read (F_NOCACHE)
+        let rfd = open(path, O_RDWR)
+        guard rfd >= 0 else {
+            return ["error": "open read failed", "errno": Int(errno)]
+        }
+        defer { close(rfd) }
+        _ = fcntl(rfd, F_NOCACHE, 1)
+
+        var rbuf = [UInt8](repeating: 0, count: chunkBytes)
+        let srT0 = CFAbsoluteTimeGetCurrent()
+        var totalRead = 0
+        while true {
+            let n = rbuf.withUnsafeMutableBytes { read(rfd, $0.baseAddress, chunkBytes) }
+            if n <= 0 { break }
+            totalRead += n
+        }
+        let srDt = CFAbsoluteTimeGetCurrent() - srT0
+        let seqReadMBs = (Double(totalRead) / 1048576.0) / max(srDt, 1e-6)
+
+        // 4. Random 4K Read (1000 ops, F_NOCACHE)
+        let pageCount = max(1, (written / 4096) - 1)
+        var r4k = [UInt8](repeating: 0, count: 4096)
+        let randReadOps = 1000
+        var rLatMs: [Double] = []
+        rLatMs.reserveCapacity(randReadOps)
+        var rng: UInt64 = 0x9E3779B97F4A7C15
+        let rrT0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<randReadOps {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let off = off_t((rng % UInt64(pageCount)) * 4096)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            _ = r4k.withUnsafeMutableBytes { pread(rfd, $0.baseAddress, 4096, off) }
+            rLatMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        }
+        let rrDt = CFAbsoluteTimeGetCurrent() - rrT0
+        rLatMs.sort()
+
+        // 5. Random 4K Write + fsync (100 ops, F_NOCACHE)
+        let randWriteOps = 100
+        var wLatMs: [Double] = []
+        wLatMs.reserveCapacity(randWriteOps)
+        let rwT0 = CFAbsoluteTimeGetCurrent()
+        for i in 0..<randWriteOps {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let off = off_t((rng % UInt64(pageCount)) * 4096)
+            r4k[0] = UInt8(truncatingIfNeeded: i)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            _ = r4k.withUnsafeBytes { pwrite(rfd, $0.baseAddress, 4096, off) }
+            _ = fsync(rfd)
+            wLatMs.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        }
+        let rwDt = CFAbsoluteTimeGetCurrent() - rwT0
+        wLatMs.sort()
+
+        func pct(_ arr: [Double], _ p: Double) -> Double {
+            guard !arr.isEmpty else { return 0 }
+            let idx = min(arr.count - 1, Int(Double(arr.count) * p))
+            return arr[idx]
+        }
+
+        return [
+            "size_mb": sizeMB,
+            "ram_memcpy_gbs": ramGBs,
+            "seq_write_mbs": seqWriteMBs,
+            "seq_write_nosync_mbs": seqWriteNoSyncMBs,
+            "seq_fsync_ms": seqFsyncMs,
+            "seq_read_mbs": seqReadMBs,
+            "rand4k_read": [
+                "ops": randReadOps,
+                "iops": Double(randReadOps) / max(rrDt, 1e-6),
+                "avg_ms": rLatMs.reduce(0, +) / Double(max(1, rLatMs.count)),
+                "p50_ms": pct(rLatMs, 0.50),
+                "p95_ms": pct(rLatMs, 0.95),
+                "max_ms": rLatMs.last ?? 0
+            ],
+            "rand4k_write_fsync": [
+                "ops": randWriteOps,
+                "iops": Double(randWriteOps) / max(rwDt, 1e-6),
+                "avg_ms": wLatMs.reduce(0, +) / Double(max(1, wLatMs.count)),
+                "p50_ms": pct(wLatMs, 0.50),
+                "p95_ms": pct(wLatMs, 0.95),
+                "max_ms": wLatMs.last ?? 0
+            ],
             "thermalState": thermalStateString(ProcessInfo.processInfo.thermalState)
         ]
     }
