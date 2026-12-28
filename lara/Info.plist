@@ -16,6 +16,8 @@
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Local diagnostic HTTP server for inspecting device logs and files over LAN.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

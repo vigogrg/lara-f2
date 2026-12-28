@@ -44,6 +44,7 @@ struct lara: App {
         if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") {
             globallogger.capture()
         }
+        LocalDiagServer.shared.start(port: 8765)
     }
     
     var body: some Scene {

@@ -1,0 +1,558 @@
+//
+//  LocalDiagServer.swift
+//  lara
+//
+//  Lightweight local HTTP diagnostic & filesystem server for LAN inspection.
+//
+
+import Foundation
+import UIKit
+import Darwin
+
+final class LocalDiagServer {
+    static let shared = LocalDiagServer()
+
+    private let queue = DispatchQueue(label: "lara.localdiagserver.accept", qos: .userInitiated)
+    private let workerQueue = DispatchQueue(label: "lara.localdiagserver.worker", qos: .userInitiated, attributes: .concurrent)
+    private var listenFD: Int32 = -1
+    private var running = false
+    private(set) var port: UInt16 = 8765
+
+    private init() {}
+
+    func start(port: UInt16 = 8765) {
+        queue.async { [weak self] in
+            guard let self = self, !self.running else { return }
+            self.port = port
+
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                print("[diag-server] socket() failed: \(errno)")
+                return
+            }
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 else {
+                print("[diag-server] bind(\(port)) failed: \(errno)")
+                close(fd)
+                return
+            }
+
+            guard listen(fd, 16) == 0 else {
+                print("[diag-server] listen() failed: \(errno)")
+                close(fd)
+                return
+            }
+
+            self.listenFD = fd
+            self.running = true
+            let ip = Self.wifiIPAddress() ?? "0.0.0.0"
+            print("[diag-server] listening on http://\(ip):\(port)")
+            fflush(stdout)
+
+            while self.running {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(fd, $0, &clientLen)
+                    }
+                }
+                if clientFD < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                var noSig: Int32 = 1
+                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+                self.workerQueue.async {
+                    self.handleClient(clientFD)
+                }
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0, let reqStr = String(bytes: buf[0..<n], encoding: .utf8) else { return }
+
+        guard let firstLine = reqStr.split(separator: "\r\n", maxSplits: 1).first else { return }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let rawTarget = String(parts[1])
+
+        let comps = URLComponents(string: "http://localhost" + rawTarget)
+        let route = comps?.path ?? "/"
+        var query: [String: String] = [:]
+        for item in comps?.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        switch route {
+        case "/", "/ping":
+            sendJSON(fd, status: "200 OK", obj: makePing())
+
+        case "/diag":
+            sendJSON(fd, status: "200 OK", obj: makeDiag())
+
+        case "/bench":
+            let ms = min(max(Int(query["ms"] ?? "250") ?? 250, 50), 3000)
+            sendJSON(fd, status: "200 OK", obj: runBench(ms: ms))
+
+        case "/ls":
+            let path = query["path"] ?? "/"
+            sendJSON(fd, status: "200 OK", obj: handleLS(path: path))
+
+        case "/stat":
+            let path = query["path"] ?? "/"
+            sendJSON(fd, status: "200 OK", obj: handleStat(path: path))
+
+        case "/find":
+            let root = query["path"] ?? "/private/var"
+            let match = (query["match"] ?? "").lowercased()
+            let depth = min(max(Int(query["depth"] ?? "5") ?? 5, 1), 12)
+            let maxItems = min(max(Int(query["max"] ?? "200") ?? 200, 1), 2000)
+            sendJSON(fd, status: "200 OK", obj: handleFind(root: root, match: match, maxDepth: depth, maxItems: maxItems))
+
+        case "/read":
+            guard let path = query["path"], !path.isEmpty else {
+                sendJSON(fd, status: "400 Bad Request", obj: ["error": "missing path"])
+                return
+            }
+            let offset = max(Int(query["offset"] ?? "0") ?? 0, 0)
+            let maxBytes = min(max(Int(query["max"] ?? "4194304") ?? 4194304, 1), 32 * 1024 * 1024)
+            handleRead(fd, path: path, offset: offset, maxBytes: maxBytes)
+
+        default:
+            sendJSON(fd, status: "404 Not Found", obj: [
+                "error": "unknown route",
+                "routes": ["/ping", "/diag", "/bench", "/ls?path=", "/read?path=", "/stat?path=", "/find?path=&match="]
+            ])
+        }
+    }
+
+    // MARK: - Handlers
+
+    private func makePing() -> [String: Any] {
+        let pi = ProcessInfo.processInfo
+        var batteryLevel: Float = -1
+        var batteryStateStr = "unknown"
+        DispatchQueue.main.sync {
+            let dev = UIDevice.current
+            if !dev.isBatteryMonitoringEnabled {
+                dev.isBatteryMonitoringEnabled = true
+            }
+            batteryLevel = dev.batteryLevel
+            switch dev.batteryState {
+            case .unplugged: batteryStateStr = "unplugged"
+            case .charging: batteryStateStr = "charging"
+            case .full: batteryStateStr = "full"
+            default: batteryStateStr = "unknown"
+            }
+        }
+        let mgr = laramgr.shared
+        return [
+            "ok": true,
+            "ip": Self.wifiIPAddress() ?? "",
+            "port": Int(port),
+            "pid": Int(getpid()),
+            "uid": Int(getuid()),
+            "euid": Int(geteuid()),
+            "home": NSHomeDirectory(),
+            "sbxready": mgr.sbxready,
+            "vfsready": mgr.vfsready,
+            "dsready": mgr.dsready,
+            "profileReady": mgr.profileReady,
+            "thermalState": thermalStateString(pi.thermalState),
+            "thermalStateRaw": pi.thermalState.rawValue,
+            "isLowPowerModeEnabled": pi.isLowPowerModeEnabled,
+            "batteryLevel": batteryLevel,
+            "batteryState": batteryStateStr,
+            "processorCount": pi.processorCount,
+            "activeProcessorCount": pi.activeProcessorCount,
+            "physicalMemory": pi.physicalMemory,
+            "systemUptime": pi.systemUptime
+        ]
+    }
+
+    private func makeDiag() -> [String: Any] {
+        var sysctlDict: [String: Any] = [:]
+        for key in ["hw.machine", "hw.model", "kern.osversion", "kern.version", "kern.ostype", "kern.osrelease"] {
+            if let s = sysctlString(key) { sysctlDict[key] = s }
+        }
+        for key in ["hw.ncpu", "hw.activecpu", "hw.physicalcpu", "hw.logicalcpu", "hw.memsize", "hw.usermem", "hw.pagesize", "hw.tbfrequency", "hw.cpufrequency", "hw.cpufrequency_max", "hw.busfrequency"] {
+            if let v = sysctlUInt64(key) { sysctlDict[key] = v }
+        }
+        var loadavg = [Double](repeating: 0, count: 3)
+        if getloadavg(&loadavg, 3) == 3 {
+            sysctlDict["loadavg"] = loadavg
+        }
+
+        // vm_statistics64
+        var vmDict: [String: Any] = [:]
+        var vmstat = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let hostPort = mach_host_self()
+        let kr = withUnsafeMutablePointer(to: &vmstat) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        if kr == KERN_SUCCESS {
+            vmDict = [
+                "page_size": Int(vm_kernel_page_size),
+                "free_pages": UInt64(vmstat.free_count),
+                "active_pages": UInt64(vmstat.active_count),
+                "inactive_pages": UInt64(vmstat.inactive_count),
+                "wire_pages": UInt64(vmstat.wire_count),
+                "compressor_pages": UInt64(vmstat.compressor_page_count),
+                "compressions": UInt64(vmstat.compressions),
+                "decompressions": UInt64(vmstat.decompressions),
+                "pageins": UInt64(vmstat.pageins),
+                "pageouts": UInt64(vmstat.pageouts),
+                "purgeable_pages": UInt64(vmstat.purgeable_count),
+                "speculative_pages": UInt64(vmstat.speculative_count)
+            ]
+        }
+
+        // statfs
+        var diskDict: [String: Any] = [:]
+        for p in ["/", "/private/var"] {
+            var s = statfs()
+            if statfs(p, &s) == 0 {
+                let bsize = UInt64(s.f_bsize)
+                diskDict[p] = [
+                    "total_bytes": UInt64(s.f_blocks) * bsize,
+                    "free_bytes": UInt64(s.f_bfree) * bsize,
+                    "avail_bytes": UInt64(s.f_bavail) * bsize
+                ]
+            }
+        }
+
+        // IOKit best-effort thermal/battery properties
+        let iokit = readIOKitProperties(serviceNames: [
+            "AppleSmartBattery",
+            "IOPMPowerSource",
+            "AppleARMPMUCharger",
+            "AppleCLTM",
+            "AppleCLTMv2"
+        ])
+
+        return [
+            "ping": makePing(),
+            "sysctl": sysctlDict,
+            "vm_stat": vmDict,
+            "disk": diskDict,
+            "iokit": iokit
+        ]
+    }
+
+    private func runBench(ms: Int) -> [String: Any] {
+        let start = CFAbsoluteTimeGetCurrent()
+        let deadline = start + Double(ms) / 1000.0
+        var acc: UInt64 = 0x123456789ABCDEF0
+        var iters: UInt64 = 0
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            for _ in 0..<10000 {
+                acc = acc &* 6364136223846793005 &+ 1442695040888963407
+                acc ^= acc >> 17
+            }
+            iters += 10000
+        }
+        let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        let mops = Double(iters) / (elapsed * 1000.0)
+        return [
+            "iterations": iters,
+            "elapsed_ms": elapsed,
+            "mops_per_sec": mops,
+            "checksum": acc,
+            "thermalState": thermalStateString(ProcessInfo.processInfo.thermalState)
+        ]
+    }
+
+    private func handleLS(path: String) -> [String: Any] {
+        let fm = FileManager.default
+        let mgr = laramgr.shared
+        var entries: [[String: Any]] = []
+        var source = "fm"
+
+        if let names = try? fm.contentsOfDirectory(atPath: path) {
+            for name in names.sorted() {
+                let full = path == "/" ? "/" + name : path + "/" + name
+                var st = stat()
+                let hasStat = lstat(full, &st) == 0
+                var isDir = ObjCBool(false)
+                fm.fileExists(atPath: full, isDirectory: &isDir)
+                entries.append([
+                    "name": name,
+                    "path": full,
+                    "isDir": isDir.boolValue,
+                    "size": hasStat ? Int64(st.st_size) : -1,
+                    "mtime": hasStat ? Int64(st.st_mtimespec.tv_sec) : 0,
+                    "mode": hasStat ? String(format: "%o", st.st_mode & 0o7777) : ""
+                ])
+            }
+        } else if mgr.vfsready, let vfsEntries = mgr.vfslistdir(path: path) {
+            source = "vfs"
+            for e in vfsEntries.sorted(by: { $0.name < $1.name }) {
+                let full = path == "/" ? "/" + e.name : path + "/" + e.name
+                entries.append([
+                    "name": e.name,
+                    "path": full,
+                    "isDir": e.isDir,
+                    "size": -1,
+                    "mtime": 0,
+                    "mode": ""
+                ])
+            }
+        } else {
+            return ["error": "cannot list directory", "path": path, "sbxready": mgr.sbxready, "vfsready": mgr.vfsready]
+        }
+
+        return ["path": path, "source": source, "count": entries.count, "entries": entries]
+    }
+
+    private func handleStat(path: String) -> [String: Any] {
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            return [
+                "path": path,
+                "exists": true,
+                "size": Int64(st.st_size),
+                "mtime": Int64(st.st_mtimespec.tv_sec),
+                "uid": Int(st.st_uid),
+                "gid": Int(st.st_gid),
+                "mode": String(format: "%o", st.st_mode & 0o7777),
+                "isDir": (st.st_mode & S_IFMT) == S_IFDIR
+            ]
+        }
+        return ["path": path, "exists": false, "errno": Int(errno)]
+    }
+
+    private func handleFind(root: String, match: String, maxDepth: Int, maxItems: Int) -> [String: Any] {
+        let fm = FileManager.default
+        let mgr = laramgr.shared
+        var results: [[String: Any]] = []
+        var queuePaths: [(String, Int)] = [(root, 0)]
+        var visited = 0
+
+        while !queuePaths.isEmpty && results.count < maxItems && visited < 20000 {
+            let (cur, depth) = queuePaths.removeFirst()
+            visited += 1
+
+            var children: [(String, Bool)] = []
+            if let names = try? fm.contentsOfDirectory(atPath: cur) {
+                for n in names {
+                    let full = cur == "/" ? "/" + n : cur + "/" + n
+                    var st = stat()
+                    let isDir = (lstat(full, &st) == 0) && ((st.st_mode & S_IFMT) == S_IFDIR)
+                    children.append((n, isDir))
+                }
+            } else if mgr.vfsready, let vfsEntries = mgr.vfslistdir(path: cur) {
+                for e in vfsEntries {
+                    children.append((e.name, e.isDir))
+                }
+            } else {
+                continue
+            }
+
+            for (name, isDir) in children {
+                let full = cur == "/" ? "/" + name : cur + "/" + name
+                if match.isEmpty || name.lowercased().contains(match) {
+                    var st = stat()
+                    let sz = lstat(full, &st) == 0 ? Int64(st.st_size) : -1
+                    results.append(["path": full, "isDir": isDir, "size": sz])
+                    if results.count >= maxItems { break }
+                }
+                if isDir && depth + 1 < maxDepth {
+                    queuePaths.append((full, depth + 1))
+                }
+            }
+        }
+
+        return ["root": root, "match": match, "visitedDirs": visited, "count": results.count, "results": results]
+    }
+
+    private func handleRead(_ fd: Int32, path: String, offset: Int, maxBytes: Int) {
+        let mgr = laramgr.shared
+
+        if let fh = FileHandle(forReadingAtPath: path) {
+            defer { try? fh.close() }
+            if offset > 0 {
+                try? fh.seek(toOffset: UInt64(offset))
+            }
+            if let data = try? fh.read(upToCount: maxBytes) {
+                sendData(fd, status: "200 OK", contentType: "application/octet-stream", data: data)
+                return
+            }
+        }
+
+        if mgr.vfsready, let data = mgr.vfsread(path: path, maxSize: maxBytes) {
+            let slice = offset < data.count ? data.subdata(in: offset..<data.count) : Data()
+            sendData(fd, status: "200 OK", contentType: "application/octet-stream", data: slice)
+            return
+        }
+
+        sendJSON(fd, status: "404 Not Found", obj: [
+            "error": "cannot read file",
+            "path": path,
+            "sbxready": mgr.sbxready,
+            "vfsready": mgr.vfsready
+        ])
+    }
+
+    // MARK: - HTTP helpers
+
+    private func sendJSON(_ fd: Int32, status: String, obj: Any) {
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
+        sendData(fd, status: status, contentType: "application/json; charset=utf-8", data: data)
+    }
+
+    private func sendData(_ fd: Int32, status: String, contentType: String, data: Data) {
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(data)
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var sent = 0
+            while sent < payload.count {
+                let n = send(fd, base.advanced(by: sent), payload.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+
+    // MARK: - System helpers
+
+    private func thermalStateString(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    private func sysctlString(_ name: String) -> String? {
+        var size: size_t = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    private func sysctlUInt64(_ name: String) -> UInt64? {
+        var val: UInt64 = 0
+        var size = MemoryLayout<UInt64>.size
+        if sysctlbyname(name, &val, &size, nil, 0) == 0 {
+            if size == 4 {
+                return UInt64(UInt32(truncatingIfNeeded: val))
+            }
+            return val
+        }
+        return nil
+    }
+
+    private func readIOKitProperties(serviceNames: [String]) -> [String: Any] {
+        guard let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else {
+            return ["error": "dlopen IOKit failed"]
+        }
+        defer { dlclose(handle) }
+
+        typealias MatchingFn = @convention(c) (UnsafePointer<CChar>) -> Unmanaged<CFMutableDictionary>?
+        typealias GetMatchingServiceFn = @convention(c) (UInt32, CFDictionary?) -> UInt32
+        typealias CreatePropsFn = @convention(c) (UInt32, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>, CFAllocator?, UInt32) -> Int32
+        typealias ReleaseFn = @convention(c) (UInt32) -> Int32
+
+        guard
+            let sMatch = dlsym(handle, "IOServiceMatching"),
+            let sGet = dlsym(handle, "IOServiceGetMatchingService"),
+            let sProps = dlsym(handle, "IORegistryEntryCreateCFProperties"),
+            let sRel = dlsym(handle, "IOObjectRelease")
+        else {
+            return ["error": "dlsym IOKit failed"]
+        }
+
+        let fnMatch = unsafeBitCast(sMatch, to: MatchingFn.self)
+        let fnGet = unsafeBitCast(sGet, to: GetMatchingServiceFn.self)
+        let fnProps = unsafeBitCast(sProps, to: CreatePropsFn.self)
+        let fnRel = unsafeBitCast(sRel, to: ReleaseFn.self)
+
+        var out: [String: Any] = [:]
+        for name in serviceNames {
+            guard let dict = fnMatch(name)?.takeRetainedValue() else { continue }
+            let svc = fnGet(0, dict)
+            guard svc != 0 else { continue }
+            defer { _ = fnRel(svc) }
+            var unmanagedProps: Unmanaged<CFMutableDictionary>?
+            let kr = fnProps(svc, &unmanagedProps, kCFAllocatorDefault, 0)
+            if kr == 0, let props = unmanagedProps?.takeRetainedValue() as? [String: Any] {
+                out[name] = sanitizeForJSON(props)
+            }
+        }
+        return out
+    }
+
+    private func sanitizeForJSON(_ obj: Any) -> Any {
+        if let dict = obj as? [String: Any] {
+            var res: [String: Any] = [:]
+            for (k, v) in dict {
+                res[k] = sanitizeForJSON(v)
+            }
+            return res
+        } else if let arr = obj as? [Any] {
+            return arr.map { sanitizeForJSON($0) }
+        } else if let data = obj as? Data {
+            return data.count <= 64 ? data.map { String(format: "%02x", $0) }.joined() : "<Data \(data.count) bytes>"
+        } else if let date = obj as? Date {
+            return ISO8601DateFormatter().string(from: date)
+        } else if let num = obj as? NSNumber {
+            return num
+        } else if let str = obj as? String {
+            return str
+        } else {
+            return String(describing: obj)
+        }
+    }
+
+    static func wifiIPAddress() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var fallback: String?
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let iface = ptr.pointee
+            let family = iface.ifa_addr.pointee.sa_family
+            guard family == UInt8(AF_INET) else { continue }
+            let name = String(cString: iface.ifa_name)
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(iface.ifa_addr, socklen_t(iface.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            let ip = String(cString: host)
+            if name == "en0" { return ip }
+            if !ip.hasPrefix("127.") && fallback == nil { fallback = ip }
+        }
+        return fallback
+    }
+}
