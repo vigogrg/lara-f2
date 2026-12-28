@@ -481,8 +481,8 @@ final class LocalDiagServer {
         }
         defer { dlclose(handle) }
 
-        typealias MatchingFn = @convention(c) (UnsafePointer<CChar>) -> Unmanaged<CFMutableDictionary>?
-        typealias GetMatchingServiceFn = @convention(c) (UInt32, CFDictionary?) -> UInt32
+        typealias MatchingFn = @convention(c) (UnsafePointer<CChar>) -> UnsafeMutableRawPointer?
+        typealias GetMatchingServiceFn = @convention(c) (UInt32, UnsafeMutableRawPointer?) -> UInt32
         typealias CreatePropsFn = @convention(c) (UInt32, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>, CFAllocator?, UInt32) -> Int32
         typealias ReleaseFn = @convention(c) (UInt32) -> Int32
 
@@ -502,7 +502,8 @@ final class LocalDiagServer {
 
         var out: [String: Any] = [:]
         for name in serviceNames {
-            guard let dict = fnMatch(name)?.takeRetainedValue() else { continue }
+            guard let dict = fnMatch(name) else { continue }
+            // IOServiceGetMatchingService consumes the +1 reference returned by IOServiceMatching.
             let svc = fnGet(0, dict)
             guard svc != 0 else { continue }
             defer { _ = fnRel(svc) }
